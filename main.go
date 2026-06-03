@@ -14,16 +14,9 @@ const usage = `prouter routes prompt requests to named handlers.
 
 usage:
   prouter check --rules routes.ini
-  prouter route --rules routes.ini --prompt "..."
-  prouter serve --rules routes.ini [--addr 127.0.0.1:8080]
+  prouter route --rules routes.ini --prompt "..." [--log decisions.jsonl]
+  prouter serve --rules routes.ini [--addr 127.0.0.1:8080] [--log decisions.jsonl]
 `
-
-type decision struct {
-	Prompt  string `json:"prompt"`
-	Handler string `json:"handler"`
-	Prefix  string `json:"prefix,omitempty"`
-	At      string `json:"at"`
-}
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
@@ -50,19 +43,6 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 }
 
-func decide(set *RuleSet, prompt string) decision {
-	handler, rule := set.HandlerFor(prompt)
-	d := decision{
-		Prompt:  prompt,
-		Handler: handler,
-		At:      time.Now().UTC().Format(time.RFC3339),
-	}
-	if rule != nil {
-		d.Prefix = rule.Prefix
-	}
-	return d
-}
-
 func runCheck(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -83,6 +63,7 @@ func runRoute(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	rules := fs.String("rules", "routes.ini", "path to routes.ini")
 	prompt := fs.String("prompt", "", "prompt text to route")
+	logPath := fs.String("log", "", "append decisions to this jsonl file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -93,9 +74,23 @@ func runRoute(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	d := NewDecision(set, *prompt, time.Now())
+	if *logPath != "" {
+		f, err := os.OpenFile(*logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			return err
+		}
+		if err := NewJournal(f).Record(d); err != nil {
+			f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+	}
 	enc := json.NewEncoder(stdout)
 	enc.SetIndent("", "  ")
-	return enc.Encode(decide(set, *prompt))
+	return enc.Encode(d)
 }
 
 func runServe(args []string, stdout, stderr io.Writer) error {
@@ -103,6 +98,7 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	rules := fs.String("rules", "routes.ini", "path to routes.ini")
 	addr := fs.String("addr", "127.0.0.1:8080", "listen address")
+	logPath := fs.String("log", "", "append decisions to this jsonl file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -110,16 +106,25 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	var journal *Journal
+	if *logPath != "" {
+		f, err := os.OpenFile(*logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		journal = NewJournal(f)
+	}
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           newRouteHandler(set),
+		Handler:           newRouteHandler(set, journal),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	fmt.Fprintf(stdout, "listening on %s with %d rules\n", *addr, len(set.Rules))
 	return srv.ListenAndServe()
 }
 
-func newRouteHandler(set *RuleSet) http.Handler {
+func newRouteHandler(set *RuleSet, journal *Journal) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/route", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -137,8 +142,15 @@ func newRouteHandler(set *RuleSet) http.Handler {
 			http.Error(w, "prompt is required", http.StatusBadRequest)
 			return
 		}
+		d := NewDecision(set, body.Prompt, time.Now())
+		if journal != nil {
+			if err := journal.Record(d); err != nil {
+				http.Error(w, "decision log write failed", http.StatusInternalServerError)
+				return
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(decide(set, body.Prompt))
+		json.NewEncoder(w).Encode(d)
 	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok\n")
